@@ -1,0 +1,132 @@
+/**
+ * Audit action vocabulary.
+ *
+ * HIPAA 164.312(b) requires a record of activity in systems holding ePHI.
+ * Every PHI read is logged, not just writes - "who looked at this chart" is
+ * the question an OCR investigation actually asks.
+ */
+export const AUDIT_ACTIONS = {
+  // Authentication
+  LOGIN_SUCCESS: 'LOGIN_SUCCESS',
+  LOGIN_FAILED: 'LOGIN_FAILED',
+  LOGOUT: 'LOGOUT',
+  TOKEN_REFRESHED: 'TOKEN_REFRESHED',
+  PASSWORD_CHANGED: 'PASSWORD_CHANGED',
+  PASSWORD_RESET_REQUESTED: 'PASSWORD_RESET_REQUESTED',
+  TWO_FA_ENABLED: 'TWO_FA_ENABLED',
+  TWO_FA_DISABLED: 'TWO_FA_DISABLED',
+  ACCOUNT_LOCKED: 'ACCOUNT_LOCKED',
+  SESSION_TIMEOUT: 'SESSION_TIMEOUT',
+
+  // PHI access
+  VIEW_PATIENT: 'VIEW_PATIENT',
+  VIEW_PATIENT_LIST: 'VIEW_PATIENT_LIST',
+  CREATE_PATIENT: 'CREATE_PATIENT',
+  UPDATE_PATIENT: 'UPDATE_PATIENT',
+  DELETE_PATIENT: 'DELETE_PATIENT',
+  VIEW_CLINICAL_RECORD: 'VIEW_CLINICAL_RECORD',
+  UPDATE_CLINICAL_RECORD: 'UPDATE_CLINICAL_RECORD',
+  VIEW_ASSESSMENT: 'VIEW_ASSESSMENT',
+  SIGN_ASSESSMENT: 'SIGN_ASSESSMENT',
+  VIEW_CARE_PLAN: 'VIEW_CARE_PLAN',
+  SIGN_CARE_PLAN: 'SIGN_CARE_PLAN',
+  VIEW_MEDICATIONS: 'VIEW_MEDICATIONS',
+  VIEW_VISIT_NOTE: 'VIEW_VISIT_NOTE',
+  SIGN_VISIT_NOTE: 'SIGN_VISIT_NOTE',
+  AMEND_VISIT_NOTE: 'AMEND_VISIT_NOTE',
+
+  // Scheduling
+  CREATE_VISIT: 'CREATE_VISIT',
+  UPDATE_VISIT: 'UPDATE_VISIT',
+  CANCEL_VISIT: 'CANCEL_VISIT',
+  ASSIGN_STAFF: 'ASSIGN_STAFF',
+  BROADCAST_OPEN_SHIFT: 'BROADCAST_OPEN_SHIFT',
+  CLAIM_OPEN_SHIFT: 'CLAIM_OPEN_SHIFT',
+  OVERRIDE_SCHEDULE_CONFLICT: 'OVERRIDE_SCHEDULE_CONFLICT',
+
+  // EVV
+  EVV_CLOCK_IN: 'EVV_CLOCK_IN',
+  EVV_CLOCK_OUT: 'EVV_CLOCK_OUT',
+  EVV_MANUAL_ENTRY: 'EVV_MANUAL_ENTRY',
+  EVV_EDIT: 'EVV_EDIT',
+  EVV_VERIFY: 'EVV_VERIFY',
+  EVV_EXPORT_TO_AGGREGATOR: 'EVV_EXPORT_TO_AGGREGATOR',
+
+  // Billing
+  CREATE_CLAIM: 'CREATE_CLAIM',
+  SUBMIT_CLAIM: 'SUBMIT_CLAIM',
+  VOID_CLAIM: 'VOID_CLAIM',
+  POST_PAYMENT: 'POST_PAYMENT',
+  CHECK_ELIGIBILITY: 'CHECK_ELIGIBILITY',
+  GENERATE_INVOICE: 'GENERATE_INVOICE',
+
+  // Documents
+  UPLOAD_DOCUMENT: 'UPLOAD_DOCUMENT',
+  DOWNLOAD_DOCUMENT: 'DOWNLOAD_DOCUMENT',
+  DELETE_DOCUMENT: 'DELETE_DOCUMENT',
+  SIGN_DOCUMENT: 'SIGN_DOCUMENT',
+  FAX_DOCUMENT: 'FAX_DOCUMENT',
+
+  // Bulk / export - the highest-risk category
+  EXPORT_DATA: 'EXPORT_DATA',
+  GENERATE_REPORT: 'GENERATE_REPORT',
+  DOWNLOAD_REPORT: 'DOWNLOAD_REPORT',
+  BULK_UPDATE: 'BULK_UPDATE',
+
+  // Administration
+  CREATE_USER: 'CREATE_USER',
+  UPDATE_USER: 'UPDATE_USER',
+  DEACTIVATE_USER: 'DEACTIVATE_USER',
+  CHANGE_ROLE: 'CHANGE_ROLE',
+  UPDATE_PERMISSIONS: 'UPDATE_PERMISSIONS',
+  UPDATE_AGENCY_SETTINGS: 'UPDATE_AGENCY_SETTINGS',
+  VIEW_AUDIT_LOG: 'VIEW_AUDIT_LOG',
+} as const;
+
+export type AuditAction = (typeof AUDIT_ACTIONS)[keyof typeof AUDIT_ACTIONS];
+
+/**
+ * Field names scrubbed from audit `details` before persistence. The audit log
+ * records that PHI was touched, not the PHI itself.
+ */
+export const AUDIT_REDACTED_FIELDS = [
+  'password',
+  'passwordHash',
+  'currentPassword',
+  'newPassword',
+  'pin',
+  'pinHash',
+  'ssn',
+  'ssnEncrypted',
+  'taxId',
+  'twoFaSecret',
+  'totpCode',
+  'accessToken',
+  'refreshToken',
+  'authorization',
+  'signatureBase64',
+  'patientSignatureBase64',
+  'caregiverSignatureBase64',
+  'dateOfBirth',
+  'medicareBeneficiaryId',
+  'medicaidId',
+  'insuranceMemberId',
+  'narrative',
+  'subjective',
+  'objective',
+  'assessment',
+  'plan',
+  'notes',
+] as const;
+
+/** Actions that must survive log rotation and be retained the full 6 years. */
+export const HIGH_RISK_AUDIT_ACTIONS: AuditAction[] = [
+  AUDIT_ACTIONS.EXPORT_DATA,
+  AUDIT_ACTIONS.DOWNLOAD_REPORT,
+  AUDIT_ACTIONS.DELETE_PATIENT,
+  AUDIT_ACTIONS.DOWNLOAD_DOCUMENT,
+  AUDIT_ACTIONS.CHANGE_ROLE,
+  AUDIT_ACTIONS.UPDATE_PERMISSIONS,
+  AUDIT_ACTIONS.BULK_UPDATE,
+  AUDIT_ACTIONS.VIEW_AUDIT_LOG,
+];

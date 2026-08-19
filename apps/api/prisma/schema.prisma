@@ -1,0 +1,1748 @@
+// Alora Health - data model
+//
+// Conventions:
+//  - Every PHI-bearing table carries agencyId. Multi-tenancy is enforced in the
+//    service layer AND by Postgres row-level security (see migrations/rls.sql).
+//  - Identifiers we must read back but never store in the clear (SSN, tax ID,
+//    TOTP secret) are AES-256-GCM ciphertext in a String column, written only
+//    through EncryptionService.
+//  - Clinical form payloads that vary by instrument (OASIS item sets, custom
+//    assessments) are Json. Everything queried or reported on is a real column.
+//  - Nothing holding PHI is ever hard-deleted by the application; records are
+//    superseded or marked void so the audit trail stays intact.
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [pgcrypto, pg_trgm]
+}
+
+// ---------------------------------------------------------------------------
+// Agency & authentication
+// ---------------------------------------------------------------------------
+
+model Agency {
+  id                     String  @id @default(uuid()) @db.Uuid
+  name                   String  @db.VarChar(255)
+  npi                    String? @unique @db.VarChar(10)
+  /// AES-256-GCM ciphertext of the EIN.
+  taxIdEncrypted         String? @map("tax_id_encrypted")
+  phone                  String? @db.VarChar(20)
+  fax                    String? @db.VarChar(20)
+  email                  String? @db.VarChar(255)
+  addressLine1           String? @map("address_line1") @db.VarChar(255)
+  addressLine2           String? @map("address_line2") @db.VarChar(255)
+  city                   String? @db.VarChar(100)
+  state                  String? @db.VarChar(2)
+  zip                    String? @db.VarChar(10)
+  /// IANA zone. Drives every date boundary the agency sees.
+  timezone               String  @default("America/New_York") @db.VarChar(50)
+  medicareProviderNumber String? @map("medicare_provider_number") @db.VarChar(20)
+  medicaidProviderNumber String? @map("medicaid_provider_number") @db.VarChar(20)
+  /// Per-state EVV overrides, keyed by USPS code. Falls back to EVV_STATE_CONFIGS.
+  evvStateConfig         Json?   @map("evv_state_config")
+  settings               Json    @default("{}")
+  payRules               Json?   @map("pay_rules")
+  isActive               Boolean @default(true) @map("is_active")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  users            User[]
+  roles            Role[]
+  patients         Patient[]
+  physicians       Physician[]
+  staffProfiles    StaffProfile[]
+  visits           Visit[]
+  recurrenceRules  RecurrenceRule[]
+  openShifts       OpenShift[]
+  evvRecords       EvvRecord[]
+  payers           Payer[]
+  serviceCodes     ServiceCode[]
+  claims           Claim[]
+  remittances      Remittance[]
+  invoices         Invoice[]
+  payments         Payment[]
+  payPeriods       PayPeriod[]
+  documents        StoredDocument[]
+  notifications    Notification[]
+  messageThreads   MessageThread[]
+  reportJobs       ReportJob[]
+
+  @@map("agencies")
+}
+
+enum UserRole {
+  super_admin
+  admin
+  supervisor
+  nurse
+  caregiver
+  billing_staff
+  office_staff
+  patient
+}
+
+model User {
+  id                  String    @id @default(uuid()) @db.Uuid
+  agencyId            String    @map("agency_id") @db.Uuid
+  email               String    @db.VarChar(255)
+  passwordHash        String    @map("password_hash") @db.VarChar(255)
+  firstName           String    @map("first_name") @db.VarChar(100)
+  lastName            String    @map("last_name") @db.VarChar(100)
+  phone               String?   @db.VarChar(20)
+  role                UserRole
+  isActive            Boolean   @default(true) @map("is_active")
+  is2faEnabled        Boolean   @default(false) @map("is_2fa_enabled")
+  /// AES-256-GCM ciphertext of the TOTP shared secret.
+  twoFaSecret         String?   @map("two_fa_secret")
+  lastLoginAt         DateTime? @map("last_login_at") @db.Timestamptz
+  passwordChangedAt   DateTime? @map("password_changed_at") @db.Timestamptz
+  failedLoginAttempts Int       @default(0) @map("failed_login_attempts")
+  lockedUntil         DateTime? @map("locked_until") @db.Timestamptz
+  /// bcrypt hash of the mobile quick-unlock PIN. Never a substitute for login.
+  pinHash             String?   @map("pin_hash") @db.VarChar(255)
+  pushToken           String?   @map("push_token")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  agency                 Agency                   @relation(fields: [agencyId], references: [id])
+  roles                  UserRoleAssignment[]
+  refreshTokens          RefreshToken[]
+  staffProfile           StaffProfile?
+  portalPatient          Patient?                 @relation("PatientPortalUser")
+  assessments            Assessment[]             @relation("AssessmentAssessor")
+  qaReviewedAssessments  Assessment[]             @relation("AssessmentQaReviewer")
+  signedCarePlans        CarePlan[]
+  signedVisitNotes       VisitNote[]              @relation("VisitNoteSigner")
+  qaReviewedVisitNotes   VisitNote[]              @relation("VisitNoteQaReviewer")
+  createdVisits          Visit[]                  @relation("VisitCreator")
+  verifiedEvvRecords     EvvRecord[]              @relation("EvvVerifier")
+  verifiedCredentials    StaffCredential[]        @relation("CredentialVerifier")
+  approvedTimeOff        StaffTimeOff[]           @relation("TimeOffApprover")
+  assignedOpenShifts     OpenShift[]              @relation("OpenShiftAssigner")
+  approvedSwaps          ShiftSwapRequest[]       @relation("SwapApprover")
+  uploadedDocuments      StoredDocument[]         @relation("DocumentUploader")
+  signatureRequests      SignatureRequest[]
+  notifications          Notification[]
+  notificationPrefs      NotificationPreference[]
+  sentMessages           SecureMessage[]
+  threadParticipations   MessageThreadParticipant[]
+  approvedPayPeriods     PayPeriod[]              @relation("PayPeriodApprover")
+  payrollExports         PayrollExport[]
+  reportJobs             ReportJob[]
+
+  @@unique([agencyId, email])
+  @@index([agencyId])
+  @@index([agencyId, role])
+  @@map("users")
+}
+
+model Role {
+  id          String  @id @default(uuid()) @db.Uuid
+  agencyId    String  @map("agency_id") @db.Uuid
+  name        String  @db.VarChar(50)
+  description String?
+  /// Built-in roles seeded with the agency; cannot be deleted.
+  isSystem    Boolean @default(false) @map("is_system")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  agency      Agency               @relation(fields: [agencyId], references: [id])
+  permissions RolePermission[]
+  users       UserRoleAssignment[]
+
+  @@unique([agencyId, name])
+  @@map("roles")
+}
+
+model Permission {
+  id          String  @id @default(uuid()) @db.Uuid
+  resource    String  @db.VarChar(100)
+  action      String  @db.VarChar(50)
+  description String?
+
+  roles RolePermission[]
+
+  @@unique([resource, action])
+  @@map("permissions")
+}
+
+model RolePermission {
+  roleId       String @map("role_id") @db.Uuid
+  permissionId String @map("permission_id") @db.Uuid
+
+  role       Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+  @@map("role_permissions")
+}
+
+model UserRoleAssignment {
+  userId String @map("user_id") @db.Uuid
+  roleId String @map("role_id") @db.Uuid
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role Role @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@id([userId, roleId])
+  @@map("user_roles")
+}
+
+model RefreshToken {
+  id         String    @id @default(uuid()) @db.Uuid
+  userId     String    @map("user_id") @db.Uuid
+  /// SHA-256 of the token. The raw value only ever exists in the client.
+  tokenHash  String    @map("token_hash") @db.VarChar(255)
+  /// Session id embedded in the access token, so one device can be revoked.
+  sessionId  String    @map("session_id") @db.Uuid
+  deviceInfo String?   @map("device_info") @db.VarChar(255)
+  ipAddress  String?   @map("ip_address") @db.Inet
+  expiresAt  DateTime  @map("expires_at") @db.Timestamptz
+  revokedAt  DateTime? @map("revoked_at") @db.Timestamptz
+  lastUsedAt DateTime? @map("last_used_at") @db.Timestamptz
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([tokenHash])
+  @@map("refresh_tokens")
+}
+
+/// Append-only. Never updated, never deleted inside the retention window.
+model AuditLog {
+  id           BigInt   @id @default(autoincrement())
+  agencyId     String   @map("agency_id") @db.Uuid
+  userId       String?  @map("user_id") @db.Uuid
+  action       String   @db.VarChar(100)
+  resourceType String?  @map("resource_type") @db.VarChar(100)
+  resourceId   String?  @map("resource_id") @db.Uuid
+  /// Request context with PHI fields redacted before write.
+  details      Json?
+  ipAddress    String?  @map("ip_address") @db.Inet
+  userAgent    String?  @map("user_agent")
+  correlationId String? @map("correlation_id") @db.VarChar(64)
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([agencyId, createdAt])
+  @@index([userId, createdAt])
+  @@index([resourceType, resourceId])
+  @@index([action, createdAt])
+  @@map("audit_logs")
+}
+
+// ---------------------------------------------------------------------------
+// Patients & clinical
+// ---------------------------------------------------------------------------
+
+enum PatientStatus {
+  pending_admission
+  active
+  on_hold
+  discharged
+  deceased
+}
+
+model Patient {
+  id                       String        @id @default(uuid()) @db.Uuid
+  agencyId                 String        @map("agency_id") @db.Uuid
+  mrn                      String?       @db.VarChar(50)
+  firstName                String        @map("first_name") @db.VarChar(100)
+  lastName                 String        @map("last_name") @db.VarChar(100)
+  dateOfBirth              DateTime      @map("date_of_birth") @db.Date
+  gender                   String?       @db.VarChar(10)
+  /// AES-256-GCM ciphertext. Surfaces only as a masked last-four.
+  ssnEncrypted             String?       @map("ssn_encrypted")
+  phoneHome                String?       @map("phone_home") @db.VarChar(20)
+  phoneCell                String?       @map("phone_cell") @db.VarChar(20)
+  email                    String?       @db.VarChar(255)
+  addressLine1             String?       @map("address_line1") @db.VarChar(255)
+  addressLine2             String?       @map("address_line2") @db.VarChar(255)
+  city                     String?       @db.VarChar(100)
+  state                    String?       @db.VarChar(2)
+  zip                      String?       @db.VarChar(10)
+  /// Geocoded home location - the anchor for every EVV geo-fence check.
+  latitude                 Decimal?      @db.Decimal(10, 8)
+  longitude                Decimal?      @db.Decimal(11, 8)
+  geoFenceRadiusMeters     Int           @default(200) @map("geo_fence_radius_meters")
+  emergencyContactName     String?       @map("emergency_contact_name") @db.VarChar(200)
+  emergencyContactPhone    String?       @map("emergency_contact_phone") @db.VarChar(20)
+  emergencyContactRelation String?       @map("emergency_contact_relation") @db.VarChar(50)
+  primaryPhysicianId       String?       @map("primary_physician_id") @db.Uuid
+  primaryDiagnosisCode     String?       @map("primary_diagnosis_code") @db.VarChar(10)
+  admissionDate            DateTime?     @map("admission_date") @db.Date
+  dischargeDate            DateTime?     @map("discharge_date") @db.Date
+  status                   PatientStatus @default(pending_admission)
+  payerPrimaryId           String?       @map("payer_primary_id") @db.Uuid
+  payerSecondaryId         String?       @map("payer_secondary_id") @db.Uuid
+  insuranceMemberId        String?       @map("insurance_member_id") @db.VarChar(50)
+  insuranceGroupNumber     String?       @map("insurance_group_number") @db.VarChar(50)
+  medicareBeneficiaryId    String?       @map("medicare_beneficiary_id") @db.VarChar(20)
+  medicaidId               String?       @map("medicaid_id") @db.VarChar(20)
+  notes                    String?
+  portalUserId             String?       @unique @map("portal_user_id") @db.Uuid
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  agency           Agency             @relation(fields: [agencyId], references: [id])
+  primaryPhysician Physician?         @relation(fields: [primaryPhysicianId], references: [id])
+  payerPrimary     Payer?             @relation("PrimaryPayer", fields: [payerPrimaryId], references: [id])
+  payerSecondary   Payer?             @relation("SecondaryPayer", fields: [payerSecondaryId], references: [id])
+  portalUser       User?              @relation("PatientPortalUser", fields: [portalUserId], references: [id])
+  diagnoses        PatientDiagnosis[]
+  allergies        PatientAllergy[]
+  carePlans        CarePlan[]
+  assessments      Assessment[]
+  medications      Medication[]
+  physicianOrders  PhysicianOrder[]
+  visits           Visit[]
+  recurrenceRules  RecurrenceRule[]
+  openShifts       OpenShift[]
+  authorizations   Authorization[]
+  evvRecords       EvvRecord[]
+  claims           Claim[]
+  invoices         Invoice[]
+  payments         Payment[]
+  eligibilityChecks EligibilityCheck[]
+  messageThreads   MessageThread[]
+
+  @@index([agencyId])
+  @@index([agencyId, status])
+  @@index([agencyId, lastName, firstName])
+  @@map("patients")
+}
+
+model Physician {
+  id           String  @id @default(uuid()) @db.Uuid
+  agencyId     String  @map("agency_id") @db.Uuid
+  npi          String? @db.VarChar(10)
+  firstName    String  @map("first_name") @db.VarChar(100)
+  lastName     String  @map("last_name") @db.VarChar(100)
+  phone        String? @db.VarChar(20)
+  fax          String? @db.VarChar(20)
+  email        String? @db.VarChar(255)
+  practiceName String? @map("practice_name") @db.VarChar(255)
+  addressLine1 String? @map("address_line1") @db.VarChar(255)
+  city         String? @db.VarChar(100)
+  state        String? @db.VarChar(2)
+  zip          String? @db.VarChar(10)
+  isActive     Boolean @default(true) @map("is_active")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  agency   Agency           @relation(fields: [agencyId], references: [id])
+  patients Patient[]
+  carePlans CarePlan[]
+  orders   PhysicianOrder[]
+  medications Medication[]
+
+  @@index([agencyId])
+  @@map("physicians")
+}
+
+model PatientDiagnosis {
+  id            String    @id @default(uuid()) @db.Uuid
+  patientId     String    @map("patient_id") @db.Uuid
+  icd10Code     String    @map("icd10_code") @db.VarChar(10)
+  description   String?
+  isPrimary     Boolean   @default(false) @map("is_primary")
+  sequenceOrder Int       @default(1) @map("sequence_order")
+  onsetDate     DateTime? @map("onset_date") @db.Date
+  resolvedDate  DateTime? @map("resolved_date") @db.Date
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  patient Patient @relation(fields: [patientId], references: [id], onDelete: Cascade)
+
+  @@index([patientId])
+  @@map("patient_diagnoses")
+}
+
+model PatientAllergy {
+  id        String  @id @default(uuid()) @db.Uuid
+  patientId String  @map("patient_id") @db.Uuid
+  allergen  String  @db.VarChar(255)
+  reaction  String?
+  severity  String? @db.VarChar(20)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  patient Patient @relation(fields: [patientId], references: [id], onDelete: Cascade)
+
+  @@index([patientId])
+  @@map("patient_allergies")
+}
+
+enum CarePlanStatus {
+  draft
+  active
+  pending_signature
+  signed
+  expired
+}
+
+/// CMS-485 "Home Health Certification and Plan of Care" equivalent.
+model CarePlan {
+  id                       String         @id @default(uuid()) @db.Uuid
+  patientId                String         @map("patient_id") @db.Uuid
+  physicianId              String?        @map("physician_id") @db.Uuid
+  certificationPeriodStart DateTime       @map("certification_period_start") @db.Date
+  certificationPeriodEnd   DateTime       @map("certification_period_end") @db.Date
+  status                   CarePlanStatus @default(draft)
+  goals                    Json?
+  interventions            Json?
+  disciplinesRequired      Json?          @map("disciplines_required")
+  /// e.g. { "SN": "2x/week x 4 weeks", "PT": "3x/week x 2 weeks" }
+  visitFrequency           Json?          @map("visit_frequency")
+  physicianSignatureDate   DateTime?      @map("physician_signature_date") @db.Date
+  signedById               String?        @map("signed_by") @db.Uuid
+  version                  Int            @default(1)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  patient   Patient    @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  physician Physician? @relation(fields: [physicianId], references: [id])
+  signedBy  User?      @relation(fields: [signedById], references: [id])
+
+  @@index([patientId])
+  @@index([certificationPeriodEnd])
+  @@map("care_plans")
+}
+
+enum AssessmentStatus {
+  draft
+  completed
+  qa_review
+  approved
+  rejected
+}
+
+model Assessment {
+  id           String           @id @default(uuid()) @db.Uuid
+  patientId    String           @map("patient_id") @db.Uuid
+  visitId      String?          @map("visit_id") @db.Uuid
+  assessorId   String           @map("assessor_id") @db.Uuid
+  /// oasis_start, oasis_recert, braden, fall_risk, ... See AssessmentType.
+  type         String           @db.VarChar(50)
+  status       AssessmentStatus @default(draft)
+  /// Item-keyed responses. Shape varies by instrument, so it stays Json.
+  data         Json
+  score        Decimal?         @db.Decimal(8, 2)
+  qaReviewedById String?        @map("qa_reviewed_by") @db.Uuid
+  qaReviewedAt DateTime?        @map("qa_reviewed_at") @db.Timestamptz
+  qaNotes      String?          @map("qa_notes")
+  completedAt  DateTime?        @map("completed_at") @db.Timestamptz
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  patient      Patient @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  visit        Visit?  @relation(fields: [visitId], references: [id])
+  assessor     User    @relation("AssessmentAssessor", fields: [assessorId], references: [id])
+  qaReviewedBy User?   @relation("AssessmentQaReviewer", fields: [qaReviewedById], references: [id])
+
+  @@index([patientId])
+  @@index([patientId, type])
+  @@map("assessments")
+}
+
+model Medication {
+  id                     String    @id @default(uuid()) @db.Uuid
+  patientId              String    @map("patient_id") @db.Uuid
+  drugName               String    @map("drug_name") @db.VarChar(255)
+  ndcCode                String?   @map("ndc_code") @db.VarChar(20)
+  dosage                 String?   @db.VarChar(100)
+  frequency              String?   @db.VarChar(100)
+  route                  String?   @db.VarChar(50)
+  prescribingPhysicianId String?   @map("prescribing_physician_id") @db.Uuid
+  startDate              DateTime? @map("start_date") @db.Date
+  endDate                DateTime? @map("end_date") @db.Date
+  isActive               Boolean   @default(true) @map("is_active")
+  notes                  String?
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  patient              Patient    @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  prescribingPhysician Physician? @relation(fields: [prescribingPhysicianId], references: [id])
+
+  @@index([patientId])
+  @@map("medications")
+}
+
+enum PhysicianOrderStatus {
+  pending
+  sent
+  signed
+  declined
+  expired
+}
+
+model PhysicianOrder {
+  id            String               @id @default(uuid()) @db.Uuid
+  patientId     String               @map("patient_id") @db.Uuid
+  physicianId   String?              @map("physician_id") @db.Uuid
+  orderType     String               @map("order_type") @db.VarChar(50)
+  description   String
+  status        PhysicianOrderStatus @default(pending)
+  orderedDate   DateTime             @map("ordered_date") @db.Date
+  signedDate    DateTime?            @map("signed_date") @db.Date
+  effectiveDate DateTime?            @map("effective_date") @db.Date
+  expiryDate    DateTime?            @map("expiry_date") @db.Date
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  patient   Patient    @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  physician Physician? @relation(fields: [physicianId], references: [id])
+
+  @@index([patientId])
+  @@index([status])
+  @@map("physician_orders")
+}
+
+// ---------------------------------------------------------------------------
+// Staff & credentials
+// ---------------------------------------------------------------------------
+
+enum Discipline {
+  RN
+  LPN
+  PT
+  OT
+  ST
+  HHA
+  MSW
+  CNA
+}
+
+enum EmploymentType {
+  full_time
+  part_time
+  per_diem
+  contract
+}
+
+model StaffProfile {
+  id                  String         @id @default(uuid()) @db.Uuid
+  userId              String         @unique @map("user_id") @db.Uuid
+  agencyId            String         @map("agency_id") @db.Uuid
+  employeeId          String?        @map("employee_id") @db.VarChar(50)
+  discipline          Discipline
+  hireDate            DateTime?      @map("hire_date") @db.Date
+  terminationDate     DateTime?      @map("termination_date") @db.Date
+  employmentType      EmploymentType @default(full_time) @map("employment_type")
+  hourlyRate          Decimal?       @map("hourly_rate") @db.Decimal(10, 2)
+  perVisitRate        Decimal?       @map("per_visit_rate") @db.Decimal(10, 2)
+  overtimeRate        Decimal?       @map("overtime_rate") @db.Decimal(10, 2)
+  mileageRate         Decimal?       @map("mileage_rate") @db.Decimal(6, 4)
+  /// AES-256-GCM ciphertext, needed for payroll export only.
+  ssnEncrypted        String?        @map("ssn_encrypted")
+  taxFilingStatus     String?        @map("tax_filing_status") @db.VarChar(20)
+  addressLine1        String?        @map("address_line1") @db.VarChar(255)
+  city                String?        @db.VarChar(100)
+  state               String?        @db.VarChar(2)
+  zip                 String?        @db.VarChar(10)
+  serviceAreaZipCodes String[]       @map("service_area_zip_codes")
+  maxPatients         Int?           @map("max_patients")
+  skills              String[]
+  languages           String[]
+  notes               String?
+  isActive            Boolean        @default(true) @map("is_active")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  user             User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  agency           Agency              @relation(fields: [agencyId], references: [id])
+  credentials      StaffCredential[]
+  availability     StaffAvailability[]
+  timeOff          StaffTimeOff[]
+  visits           Visit[]
+  visitNotes       VisitNote[]
+  recurrenceRules  RecurrenceRule[]
+  claimedShifts    OpenShift[]         @relation("OpenShiftClaimer")
+  evvRecords       EvvRecord[]
+  payLines         PayLine[]
+  swapRequests     ShiftSwapRequest[]  @relation("SwapRequester")
+  swapTargets      ShiftSwapRequest[]  @relation("SwapTarget")
+
+  @@index([agencyId])
+  @@index([agencyId, discipline])
+  @@map("staff_profiles")
+}
+
+enum CredentialStatus {
+  active
+  expiring_soon
+  expired
+  pending_renewal
+}
+
+model StaffCredential {
+  id               String           @id @default(uuid()) @db.Uuid
+  staffProfileId   String           @map("staff_profile_id") @db.Uuid
+  credentialType   String           @map("credential_type") @db.VarChar(100)
+  credentialName   String           @map("credential_name") @db.VarChar(255)
+  credentialNumber String?          @map("credential_number") @db.VarChar(100)
+  issuingAuthority String?          @map("issuing_authority") @db.VarChar(255)
+  issueDate        DateTime?        @map("issue_date") @db.Date
+  expiryDate       DateTime?        @map("expiry_date") @db.Date
+  status           CredentialStatus @default(active)
+  documentId       String?          @map("document_id") @db.Uuid
+  /// Lead time on the expiry alert. 30 days by default.
+  alertDaysBefore  Int              @default(30) @map("alert_days_before")
+  verifiedById     String?          @map("verified_by") @db.Uuid
+  verifiedAt       DateTime?        @map("verified_at") @db.Timestamptz
+  notes            String?
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  staffProfile StaffProfile    @relation(fields: [staffProfileId], references: [id], onDelete: Cascade)
+  document     StoredDocument? @relation(fields: [documentId], references: [id])
+  verifiedBy   User?           @relation("CredentialVerifier", fields: [verifiedById], references: [id])
+
+  @@index([staffProfileId])
+  @@index([expiryDate])
+  @@index([status])
+  @@map("staff_credentials")
+}
+
+model StaffAvailability {
+  id             String    @id @default(uuid()) @db.Uuid
+  staffProfileId String    @map("staff_profile_id") @db.Uuid
+  /// 0 = Sunday ... 6 = Saturday
+  dayOfWeek      Int       @map("day_of_week") @db.SmallInt
+  startTime      DateTime  @map("start_time") @db.Time(0)
+  endTime        DateTime  @map("end_time") @db.Time(0)
+  isAvailable    Boolean   @default(true) @map("is_available")
+  effectiveDate  DateTime? @map("effective_date") @db.Date
+  endDate        DateTime? @map("end_date") @db.Date
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  staffProfile StaffProfile @relation(fields: [staffProfileId], references: [id], onDelete: Cascade)
+
+  @@index([staffProfileId])
+  @@map("staff_availability")
+}
+
+enum TimeOffStatus {
+  pending
+  approved
+  denied
+  cancelled
+}
+
+model StaffTimeOff {
+  id             String        @id @default(uuid()) @db.Uuid
+  staffProfileId String        @map("staff_profile_id") @db.Uuid
+  startDate      DateTime      @map("start_date") @db.Date
+  endDate        DateTime      @map("end_date") @db.Date
+  type           String        @db.VarChar(20)
+  status         TimeOffStatus @default(pending)
+  approvedById   String?       @map("approved_by") @db.Uuid
+  notes          String?
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  staffProfile StaffProfile @relation(fields: [staffProfileId], references: [id], onDelete: Cascade)
+  approvedBy   User?        @relation("TimeOffApprover", fields: [approvedById], references: [id])
+
+  @@index([staffProfileId])
+  @@index([startDate, endDate])
+  @@map("staff_time_off")
+}
+
+// ---------------------------------------------------------------------------
+// Scheduling
+// ---------------------------------------------------------------------------
+
+enum VisitStatus {
+  scheduled
+  in_progress
+  completed
+  missed
+  cancelled
+  rescheduled
+}
+
+enum VisitPriority {
+  low
+  normal
+  high
+  urgent
+}
+
+model Visit {
+  id               String        @id @default(uuid()) @db.Uuid
+  agencyId         String        @map("agency_id") @db.Uuid
+  patientId        String        @map("patient_id") @db.Uuid
+  staffId          String?       @map("staff_id") @db.Uuid
+  authorizationId  String?       @map("authorization_id") @db.Uuid
+  visitType        String        @map("visit_type") @db.VarChar(50)
+  serviceCode      String?       @map("service_code") @db.VarChar(20)
+  status           VisitStatus   @default(scheduled)
+  scheduledDate    DateTime      @map("scheduled_date") @db.Date
+  scheduledStart   DateTime      @map("scheduled_start") @db.Time(0)
+  scheduledEnd     DateTime      @map("scheduled_end") @db.Time(0)
+  actualStart      DateTime?     @map("actual_start") @db.Timestamptz
+  actualEnd        DateTime?     @map("actual_end") @db.Timestamptz
+  isRecurring      Boolean       @default(false) @map("is_recurring")
+  recurrenceRuleId String?       @map("recurrence_rule_id") @db.Uuid
+  notes            String?
+  cancelReason     String?       @map("cancel_reason")
+  missedReason     String?       @map("missed_reason")
+  priority         VisitPriority @default(normal)
+  /// Set when a supervisor knowingly schedules through a blocking conflict.
+  conflictOverride Json?         @map("conflict_override")
+  createdById      String?       @map("created_by") @db.Uuid
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  agency         Agency          @relation(fields: [agencyId], references: [id])
+  patient        Patient         @relation(fields: [patientId], references: [id])
+  staff          StaffProfile?   @relation(fields: [staffId], references: [id])
+  authorization  Authorization?  @relation(fields: [authorizationId], references: [id])
+  recurrenceRule RecurrenceRule? @relation(fields: [recurrenceRuleId], references: [id])
+  createdBy      User?           @relation("VisitCreator", fields: [createdById], references: [id])
+  notes_         VisitNote[]
+  vitals         VisitVitals[]
+  tasks          VisitTask[]
+  assessments    Assessment[]
+  evvRecord      EvvRecord?
+  openShift      OpenShift?
+  swapRequests   ShiftSwapRequest[]
+  claimLines     ClaimLine[]
+  invoiceLines   InvoiceLine[]
+  payLines       PayLine[]
+
+  @@index([agencyId, scheduledDate])
+  @@index([patientId, scheduledDate])
+  @@index([staffId, scheduledDate])
+  @@index([agencyId, status, scheduledDate])
+  @@map("visits")
+}
+
+enum VisitNoteStatus {
+  draft
+  completed
+  qa_review
+  approved
+  addendum
+}
+
+model VisitNote {
+  id             String          @id @default(uuid()) @db.Uuid
+  visitId        String          @map("visit_id") @db.Uuid
+  staffId        String          @map("staff_id") @db.Uuid
+  noteType       String          @map("note_type") @db.VarChar(50)
+  subjective     String?
+  objective      String?
+  assessment     String?
+  plan           String?
+  narrative      String?
+  formData       Json?           @map("form_data")
+  status         VisitNoteStatus @default(draft)
+  signedAt       DateTime?       @map("signed_at") @db.Timestamptz
+  signedById     String?         @map("signed_by") @db.Uuid
+  qaReviewedById String?         @map("qa_reviewed_by") @db.Uuid
+  qaReviewedAt   DateTime?       @map("qa_reviewed_at") @db.Timestamptz
+  /// A signed note is never edited in place; an addendum points back to it.
+  amendsNoteId   String?         @map("amends_note_id") @db.Uuid
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  visit        Visit         @relation(fields: [visitId], references: [id], onDelete: Cascade)
+  staff        StaffProfile  @relation(fields: [staffId], references: [id])
+  signedBy     User?         @relation("VisitNoteSigner", fields: [signedById], references: [id])
+  qaReviewedBy User?         @relation("VisitNoteQaReviewer", fields: [qaReviewedById], references: [id])
+
+  @@index([visitId])
+  @@index([status])
+  @@map("visit_notes")
+}
+
+model VisitVitals {
+  id                      String   @id @default(uuid()) @db.Uuid
+  visitId                 String   @map("visit_id") @db.Uuid
+  bloodPressureSystolic   Int?     @map("blood_pressure_systolic")
+  bloodPressureDiastolic  Int?     @map("blood_pressure_diastolic")
+  heartRate               Int?     @map("heart_rate")
+  respiratoryRate         Int?     @map("respiratory_rate")
+  temperature             Decimal? @db.Decimal(5, 2)
+  temperatureUnit         String   @default("F") @map("temperature_unit") @db.VarChar(1)
+  oxygenSaturation        Decimal? @map("oxygen_saturation") @db.Decimal(5, 2)
+  weight                  Decimal? @db.Decimal(6, 2)
+  weightUnit              String   @default("lbs") @map("weight_unit") @db.VarChar(3)
+  /// 0-10 numeric rating scale.
+  painLevel               Int?     @map("pain_level")
+  bloodGlucose            Int?     @map("blood_glucose")
+  notes                   String?
+  /// True when a value crossed a critical threshold and was escalated.
+  isCritical              Boolean  @default(false) @map("is_critical")
+  recordedAt              DateTime @default(now()) @map("recorded_at") @db.Timestamptz
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  visit Visit @relation(fields: [visitId], references: [id], onDelete: Cascade)
+
+  @@index([visitId])
+  @@map("visit_vitals")
+}
+
+model VisitTask {
+  id          String    @id @default(uuid()) @db.Uuid
+  visitId     String    @map("visit_id") @db.Uuid
+  taskName    String    @map("task_name") @db.VarChar(255)
+  description String?
+  isCompleted Boolean   @default(false) @map("is_completed")
+  completedAt DateTime? @map("completed_at") @db.Timestamptz
+  sortOrder   Int       @default(0) @map("sort_order")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  visit Visit @relation(fields: [visitId], references: [id], onDelete: Cascade)
+
+  @@index([visitId])
+  @@map("visit_tasks")
+}
+
+model RecurrenceRule {
+  id             String    @id @default(uuid()) @db.Uuid
+  agencyId       String    @map("agency_id") @db.Uuid
+  patientId      String    @map("patient_id") @db.Uuid
+  staffId        String?   @map("staff_id") @db.Uuid
+  visitType      String    @map("visit_type") @db.VarChar(50)
+  serviceCode    String?   @map("service_code") @db.VarChar(20)
+  frequency      String    @db.VarChar(20)
+  /// 0 = Sunday ... 6 = Saturday
+  daysOfWeek     Int[]     @map("days_of_week")
+  startTime      DateTime  @map("start_time") @db.Time(0)
+  endTime        DateTime  @map("end_time") @db.Time(0)
+  startDate      DateTime  @map("start_date") @db.Date
+  endDate        DateTime? @map("end_date") @db.Date
+  maxOccurrences Int?      @map("max_occurrences")
+  /// How far ahead visits have been materialised from this rule.
+  generatedThrough DateTime? @map("generated_through") @db.Date
+  isActive       Boolean   @default(true) @map("is_active")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  agency  Agency        @relation(fields: [agencyId], references: [id])
+  patient Patient       @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  staff   StaffProfile? @relation(fields: [staffId], references: [id])
+  visits  Visit[]
+
+  @@index([agencyId, isActive])
+  @@index([patientId])
+  @@map("recurrence_rules")
+}
+
+enum OpenShiftStatus {
+  open
+  claimed
+  assigned
+  expired
+  cancelled
+}
+
+model OpenShift {
+  id                 String          @id @default(uuid()) @db.Uuid
+  agencyId           String          @map("agency_id") @db.Uuid
+  visitId            String?         @unique @map("visit_id") @db.Uuid
+  patientId          String          @map("patient_id") @db.Uuid
+  visitType          String          @map("visit_type") @db.VarChar(50)
+  requiredDiscipline Discipline      @map("required_discipline")
+  requiredSkills     String[]        @map("required_skills")
+  scheduledDate      DateTime        @map("scheduled_date") @db.Date
+  startTime          DateTime        @map("start_time") @db.Time(0)
+  endTime            DateTime        @map("end_time") @db.Time(0)
+  status             OpenShiftStatus @default(open)
+  claimedById        String?         @map("claimed_by") @db.Uuid
+  claimedAt          DateTime?       @map("claimed_at") @db.Timestamptz
+  assignedById       String?         @map("assigned_by") @db.Uuid
+  notes              String?
+  broadcastAt        DateTime?       @map("broadcast_at") @db.Timestamptz
+  expiresAt          DateTime?       @map("expires_at") @db.Timestamptz
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  agency     Agency        @relation(fields: [agencyId], references: [id])
+  visit      Visit?        @relation(fields: [visitId], references: [id])
+  patient    Patient       @relation(fields: [patientId], references: [id])
+  claimedBy  StaffProfile? @relation("OpenShiftClaimer", fields: [claimedById], references: [id])
+  assignedBy User?         @relation("OpenShiftAssigner", fields: [assignedById], references: [id])
+
+  @@index([agencyId, status, scheduledDate])
+  @@map("open_shifts")
+}
+
+enum SwapStatus {
+  pending
+  approved
+  denied
+  cancelled
+}
+
+model ShiftSwapRequest {
+  id                String     @id @default(uuid()) @db.Uuid
+  visitId           String     @map("visit_id") @db.Uuid
+  requestingStaffId String     @map("requesting_staff_id") @db.Uuid
+  /// Null for an open swap offered to anyone qualified.
+  targetStaffId     String?    @map("target_staff_id") @db.Uuid
+  status            SwapStatus @default(pending)
+  reason            String?
+  approvedById      String?    @map("approved_by") @db.Uuid
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  visit           Visit         @relation(fields: [visitId], references: [id], onDelete: Cascade)
+  requestingStaff StaffProfile  @relation("SwapRequester", fields: [requestingStaffId], references: [id])
+  targetStaff     StaffProfile? @relation("SwapTarget", fields: [targetStaffId], references: [id])
+  approvedBy      User?         @relation("SwapApprover", fields: [approvedById], references: [id])
+
+  @@index([visitId])
+  @@index([status])
+  @@map("shift_swap_requests")
+}
+
+enum AuthorizationStatus {
+  pending
+  active
+  exhausted
+  expired
+}
+
+model Authorization {
+  id                  String              @id @default(uuid()) @db.Uuid
+  patientId           String              @map("patient_id") @db.Uuid
+  payerId             String              @map("payer_id") @db.Uuid
+  authorizationNumber String?             @map("authorization_number") @db.VarChar(50)
+  serviceCode         String?             @map("service_code") @db.VarChar(20)
+  startDate           DateTime            @map("start_date") @db.Date
+  endDate             DateTime            @map("end_date") @db.Date
+  authorizedVisits    Int?                @map("authorized_visits")
+  usedVisits          Int                 @default(0) @map("used_visits")
+  authorizedHours     Decimal?            @map("authorized_hours") @db.Decimal(8, 2)
+  usedHours           Decimal             @default(0) @map("used_hours") @db.Decimal(8, 2)
+  status              AuthorizationStatus @default(active)
+  notes               String?
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  patient Patient @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  payer   Payer   @relation(fields: [payerId], references: [id])
+  visits  Visit[]
+  claims  Claim[]
+
+  @@index([patientId])
+  @@index([endDate])
+  @@map("authorizations")
+}
+
+// ---------------------------------------------------------------------------
+// EVV
+// ---------------------------------------------------------------------------
+
+enum EvvMethod {
+  gps
+  telephony
+  manual
+  fvv
+}
+
+enum EvvStatus {
+  pending
+  verified
+  flagged
+  exception
+  exported
+  rejected
+}
+
+enum AggregatorStatus {
+  pending
+  accepted
+  rejected
+}
+
+/// One record per visit, carrying the Cures Act six data elements.
+model EvvRecord {
+  id        String @id @default(uuid()) @db.Uuid
+  visitId   String @unique @map("visit_id") @db.Uuid
+  agencyId  String @map("agency_id") @db.Uuid
+  staffId   String @map("staff_id") @db.Uuid
+  patientId String @map("patient_id") @db.Uuid
+
+  // 1. type of service, 2. patient, 3. caregiver, 4. date of service
+  serviceType String   @map("service_type") @db.VarChar(50)
+  serviceDate DateTime @map("service_date") @db.Date
+
+  // 5. time in / time out
+  clockInTime  DateTime? @map("clock_in_time") @db.Timestamptz
+  clockOutTime DateTime? @map("clock_out_time") @db.Timestamptz
+
+  // 6. location of service
+  clockInMethod        EvvMethod  @map("clock_in_method")
+  clockOutMethod       EvvMethod? @map("clock_out_method")
+  clockInLatitude      Decimal?   @map("clock_in_latitude") @db.Decimal(10, 8)
+  clockInLongitude     Decimal?   @map("clock_in_longitude") @db.Decimal(11, 8)
+  clockOutLatitude     Decimal?   @map("clock_out_latitude") @db.Decimal(10, 8)
+  clockOutLongitude    Decimal?   @map("clock_out_longitude") @db.Decimal(11, 8)
+  clockInAccuracyMeters  Int?     @map("clock_in_accuracy_meters")
+  clockOutAccuracyMeters Int?     @map("clock_out_accuracy_meters")
+  clockInPhoneNumber   String?    @map("clock_in_phone_number") @db.VarChar(20)
+  clockOutPhoneNumber  String?    @map("clock_out_phone_number") @db.VarChar(20)
+  clockInAddress       String?    @map("clock_in_address")
+  clockOutAddress      String?    @map("clock_out_address")
+
+  clockInWithinGeofence   Boolean? @map("clock_in_within_geofence")
+  clockOutWithinGeofence  Boolean? @map("clock_out_within_geofence")
+  clockInDistanceMeters   Int?     @map("clock_in_distance_meters")
+  clockOutDistanceMeters  Int?     @map("clock_out_distance_meters")
+
+  patientSignatureKey   String? @map("patient_signature_key") @db.VarChar(500)
+  caregiverSignatureKey String? @map("caregiver_signature_key") @db.VarChar(500)
+
+  status          EvvStatus @default(pending)
+  exceptionCodes  String[]  @map("exception_codes")
+  exceptionReason String?   @map("exception_reason")
+  verifiedById    String?   @map("verified_by") @db.Uuid
+  verifiedAt      DateTime? @map("verified_at") @db.Timestamptz
+
+  /// Every edit to a clocked time is retained - states audit this directly.
+  editHistory Json? @map("edit_history")
+
+  aggregatorSubmittedAt   DateTime?         @map("aggregator_submitted_at") @db.Timestamptz
+  aggregatorStatus        AggregatorStatus? @map("aggregator_status")
+  aggregatorTransactionId String?           @map("aggregator_transaction_id") @db.VarChar(100)
+  aggregatorErrorMessage  String?           @map("aggregator_error_message")
+  aggregatorAttempts      Int               @default(0) @map("aggregator_attempts")
+
+  totalMinutes Int? @map("total_minutes")
+
+  /// Client-supplied key that makes an offline replay idempotent.
+  idempotencyKey String? @unique @map("idempotency_key") @db.VarChar(100)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  visit      Visit        @relation(fields: [visitId], references: [id], onDelete: Cascade)
+  agency     Agency       @relation(fields: [agencyId], references: [id])
+  staff      StaffProfile @relation(fields: [staffId], references: [id])
+  patient    Patient      @relation(fields: [patientId], references: [id])
+  verifiedBy User?        @relation("EvvVerifier", fields: [verifiedById], references: [id])
+  payLines   PayLine[]
+
+  @@index([agencyId, serviceDate])
+  @@index([agencyId, status])
+  @@index([staffId, serviceDate])
+  @@index([aggregatorStatus])
+  @@map("evv_records")
+}
+
+// ---------------------------------------------------------------------------
+// Billing & claims
+// ---------------------------------------------------------------------------
+
+enum PayerType {
+  medicare
+  medicaid
+  managed_care
+  commercial
+  va
+  private_pay
+  workers_comp
+  long_term_care
+}
+
+model Payer {
+  id                    String    @id @default(uuid()) @db.Uuid
+  agencyId              String    @map("agency_id") @db.Uuid
+  name                  String    @db.VarChar(255)
+  payerType             PayerType @map("payer_type")
+  /// Clearinghouse payer id used in the 837 NM1 loop.
+  payerIdCode           String?   @map("payer_id_code") @db.VarChar(50)
+  billingFormat         String    @default("edi_837p") @map("billing_format") @db.VarChar(20)
+  addressLine1          String?   @map("address_line1") @db.VarChar(255)
+  city                  String?   @db.VarChar(100)
+  state                 String?   @db.VarChar(2)
+  zip                   String?   @db.VarChar(10)
+  phone                 String?   @db.VarChar(20)
+  /// Days after service date the payer stops accepting a claim.
+  timelyFilingDays      Int       @default(365) @map("timely_filing_days")
+  requiresAuthorization Boolean   @default(false) @map("requires_authorization")
+  requiresEvv           Boolean   @default(false) @map("requires_evv")
+  isActive              Boolean   @default(true) @map("is_active")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  agency            Agency             @relation(fields: [agencyId], references: [id])
+  primaryPatients   Patient[]          @relation("PrimaryPayer")
+  secondaryPatients Patient[]          @relation("SecondaryPayer")
+  authorizations    Authorization[]
+  rates             PayerRate[]
+  claims            Claim[]
+  remittances       Remittance[]
+  eligibilityChecks EligibilityCheck[]
+
+  @@index([agencyId])
+  @@map("payers")
+}
+
+model ServiceCode {
+  id          String   @id @default(uuid()) @db.Uuid
+  agencyId    String   @map("agency_id") @db.Uuid
+  code        String   @db.VarChar(20)
+  description String
+  revenueCode String?  @map("revenue_code") @db.VarChar(10)
+  modifiers   String[]
+  unitType    String   @default("visit") @map("unit_type") @db.VarChar(20)
+  isActive    Boolean  @default(true) @map("is_active")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  agency Agency      @relation(fields: [agencyId], references: [id])
+  rates  PayerRate[]
+
+  @@unique([agencyId, code])
+  @@map("service_codes")
+}
+
+model PayerRate {
+  id            String    @id @default(uuid()) @db.Uuid
+  payerId       String    @map("payer_id") @db.Uuid
+  serviceCodeId String    @map("service_code_id") @db.Uuid
+  rate          Decimal   @db.Decimal(10, 2)
+  effectiveDate DateTime  @map("effective_date") @db.Date
+  endDate       DateTime? @map("end_date") @db.Date
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  payer       Payer       @relation(fields: [payerId], references: [id], onDelete: Cascade)
+  serviceCode ServiceCode @relation(fields: [serviceCodeId], references: [id])
+
+  @@index([payerId, serviceCodeId, effectiveDate])
+  @@map("payer_rates")
+}
+
+enum ClaimStatus {
+  draft
+  pending_qa
+  qa_failed
+  ready_to_bill
+  submitted
+  accepted
+  rejected
+  denied
+  partially_paid
+  paid
+  appealed
+  written_off
+  voided
+}
+
+model Claim {
+  id                      String      @id @default(uuid()) @db.Uuid
+  agencyId                String      @map("agency_id") @db.Uuid
+  patientId               String      @map("patient_id") @db.Uuid
+  payerId                 String      @map("payer_id") @db.Uuid
+  authorizationId         String?     @map("authorization_id") @db.Uuid
+  /// Agency-assigned control number - the 837 CLM01.
+  claimNumber             String      @map("claim_number") @db.VarChar(50)
+  claimType               String      @default("edi_837p") @map("claim_type") @db.VarChar(20)
+  status                  ClaimStatus @default(draft)
+  statementFromDate       DateTime    @map("statement_from_date") @db.Date
+  statementToDate         DateTime    @map("statement_to_date") @db.Date
+  totalChargeAmount       Decimal     @default(0) @map("total_charge_amount") @db.Decimal(12, 2)
+  totalPaidAmount         Decimal     @default(0) @map("total_paid_amount") @db.Decimal(12, 2)
+  totalAdjustmentAmount   Decimal     @default(0) @map("total_adjustment_amount") @db.Decimal(12, 2)
+  patientResponsibility   Decimal     @default(0) @map("patient_responsibility") @db.Decimal(12, 2)
+  diagnosisCodes          String[]    @map("diagnosis_codes")
+  authorizationNumber     String?     @map("authorization_number") @db.VarChar(50)
+  payerClaimControlNumber String?     @map("payer_claim_control_number") @db.VarChar(50)
+  submittedAt             DateTime?   @map("submitted_at") @db.Timestamptz
+  acceptedAt              DateTime?   @map("accepted_at") @db.Timestamptz
+  paidAt                  DateTime?   @map("paid_at") @db.Timestamptz
+  ediFileKey              String?     @map("edi_file_key") @db.VarChar(500)
+  rejectionReason         String?     @map("rejection_reason")
+  denialCodes             String[]    @map("denial_codes")
+  isCorrected             Boolean     @default(false) @map("is_corrected")
+  originalClaimId         String?     @map("original_claim_id") @db.Uuid
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  agency         Agency                   @relation(fields: [agencyId], references: [id])
+  patient        Patient                  @relation(fields: [patientId], references: [id])
+  payer          Payer                    @relation(fields: [payerId], references: [id])
+  authorization  Authorization?           @relation(fields: [authorizationId], references: [id])
+  originalClaim  Claim?                   @relation("ClaimCorrection", fields: [originalClaimId], references: [id])
+  corrections    Claim[]                  @relation("ClaimCorrection")
+  lines          ClaimLine[]
+  payments       Payment[]
+  claimPayments  RemittanceClaimPayment[]
+
+  @@unique([agencyId, claimNumber])
+  @@index([agencyId, status])
+  @@index([patientId])
+  @@index([payerId, status])
+  @@map("claims")
+}
+
+model ClaimLine {
+  id               String   @id @default(uuid()) @db.Uuid
+  claimId          String   @map("claim_id") @db.Uuid
+  visitId          String?  @map("visit_id") @db.Uuid
+  lineNumber       Int      @map("line_number")
+  serviceDate      DateTime @map("service_date") @db.Date
+  serviceCode      String   @map("service_code") @db.VarChar(20)
+  modifiers        String[]
+  revenueCode      String?  @map("revenue_code") @db.VarChar(10)
+  units            Decimal  @db.Decimal(10, 2)
+  unitRate         Decimal  @map("unit_rate") @db.Decimal(10, 2)
+  chargeAmount     Decimal  @map("charge_amount") @db.Decimal(12, 2)
+  allowedAmount    Decimal? @map("allowed_amount") @db.Decimal(12, 2)
+  paidAmount       Decimal? @map("paid_amount") @db.Decimal(12, 2)
+  adjustmentAmount Decimal? @map("adjustment_amount") @db.Decimal(12, 2)
+  /// 1-based pointers into the claim's diagnosisCodes array.
+  diagnosisPointers Int[]   @map("diagnosis_pointers")
+  denialCodes      String[] @map("denial_codes")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  claim Claim  @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  visit Visit? @relation(fields: [visitId], references: [id])
+
+  @@unique([claimId, lineNumber])
+  @@index([visitId])
+  @@map("claim_lines")
+}
+
+model Remittance {
+  id                String   @id @default(uuid()) @db.Uuid
+  agencyId          String   @map("agency_id") @db.Uuid
+  payerId           String   @map("payer_id") @db.Uuid
+  checkOrEftNumber  String   @map("check_or_eft_number") @db.VarChar(50)
+  paymentMethod     String   @map("payment_method") @db.VarChar(20)
+  paymentAmount     Decimal  @map("payment_amount") @db.Decimal(12, 2)
+  paymentDate       DateTime @map("payment_date") @db.Date
+  status            String   @default("received") @db.VarChar(20)
+  rawFileKey        String?  @map("raw_file_key") @db.VarChar(500)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  agency        Agency                   @relation(fields: [agencyId], references: [id])
+  payer         Payer                    @relation(fields: [payerId], references: [id])
+  claimPayments RemittanceClaimPayment[]
+  payments      Payment[]
+
+  @@index([agencyId, paymentDate])
+  @@map("remittances")
+}
+
+model RemittanceClaimPayment {
+  id                      String  @id @default(uuid()) @db.Uuid
+  remittanceId            String  @map("remittance_id") @db.Uuid
+  claimId                 String? @map("claim_id") @db.Uuid
+  payerClaimControlNumber String  @map("payer_claim_control_number") @db.VarChar(50)
+  claimStatusCode         String  @map("claim_status_code") @db.VarChar(10)
+  chargeAmount            Decimal @map("charge_amount") @db.Decimal(12, 2)
+  paidAmount              Decimal @map("paid_amount") @db.Decimal(12, 2)
+  patientResponsibility   Decimal @default(0) @map("patient_responsibility") @db.Decimal(12, 2)
+  /// CAS segments: [{ groupCode, reasonCode, amount, quantity }]
+  adjustments             Json?
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  remittance Remittance @relation(fields: [remittanceId], references: [id], onDelete: Cascade)
+  claim      Claim?     @relation(fields: [claimId], references: [id])
+
+  @@index([remittanceId])
+  @@index([claimId])
+  @@map("remittance_claim_payments")
+}
+
+model EligibilityCheck {
+  id                  String    @id @default(uuid()) @db.Uuid
+  patientId           String    @map("patient_id") @db.Uuid
+  payerId             String    @map("payer_id") @db.Uuid
+  checkedAt           DateTime  @default(now()) @map("checked_at") @db.Timestamptz
+  status              String    @db.VarChar(20)
+  coverageStartDate   DateTime? @map("coverage_start_date") @db.Date
+  coverageEndDate     DateTime? @map("coverage_end_date") @db.Date
+  planName            String?   @map("plan_name") @db.VarChar(255)
+  copayAmount         Decimal?  @map("copay_amount") @db.Decimal(10, 2)
+  coinsurancePercent  Decimal?  @map("coinsurance_percent") @db.Decimal(5, 2)
+  deductibleTotal     Decimal?  @map("deductible_total") @db.Decimal(10, 2)
+  deductibleRemaining Decimal?  @map("deductible_remaining") @db.Decimal(10, 2)
+  outOfPocketRemaining Decimal? @map("out_of_pocket_remaining") @db.Decimal(10, 2)
+  rawResponse         Json?     @map("raw_response")
+  errorMessage        String?   @map("error_message")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  patient Patient @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  payer   Payer   @relation(fields: [payerId], references: [id])
+
+  @@index([patientId, checkedAt])
+  @@map("eligibility_checks")
+}
+
+enum InvoiceStatus {
+  draft
+  sent
+  partially_paid
+  paid
+  overdue
+  void
+}
+
+model Invoice {
+  id            String        @id @default(uuid()) @db.Uuid
+  agencyId      String        @map("agency_id") @db.Uuid
+  patientId     String        @map("patient_id") @db.Uuid
+  invoiceNumber String        @map("invoice_number") @db.VarChar(50)
+  status        InvoiceStatus @default(draft)
+  issueDate     DateTime      @map("issue_date") @db.Date
+  dueDate       DateTime      @map("due_date") @db.Date
+  periodStart   DateTime      @map("period_start") @db.Date
+  periodEnd     DateTime      @map("period_end") @db.Date
+  subtotal      Decimal       @default(0) @db.Decimal(12, 2)
+  taxAmount     Decimal       @default(0) @map("tax_amount") @db.Decimal(12, 2)
+  totalAmount   Decimal       @default(0) @map("total_amount") @db.Decimal(12, 2)
+  amountPaid    Decimal       @default(0) @map("amount_paid") @db.Decimal(12, 2)
+  pdfKey        String?       @map("pdf_key") @db.VarChar(500)
+  sentAt        DateTime?     @map("sent_at") @db.Timestamptz
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  agency   Agency        @relation(fields: [agencyId], references: [id])
+  patient  Patient       @relation(fields: [patientId], references: [id])
+  lines    InvoiceLine[]
+  payments Payment[]
+
+  @@unique([agencyId, invoiceNumber])
+  @@index([agencyId, status])
+  @@map("invoices")
+}
+
+model InvoiceLine {
+  id          String   @id @default(uuid()) @db.Uuid
+  invoiceId   String   @map("invoice_id") @db.Uuid
+  visitId     String?  @map("visit_id") @db.Uuid
+  description String
+  serviceDate DateTime @map("service_date") @db.Date
+  quantity    Decimal  @db.Decimal(10, 2)
+  unitRate    Decimal  @map("unit_rate") @db.Decimal(10, 2)
+  amount      Decimal  @db.Decimal(12, 2)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  invoice Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  visit   Visit?  @relation(fields: [visitId], references: [id])
+
+  @@index([invoiceId])
+  @@map("invoice_lines")
+}
+
+model Payment {
+  id              String   @id @default(uuid()) @db.Uuid
+  agencyId        String   @map("agency_id") @db.Uuid
+  patientId       String?  @map("patient_id") @db.Uuid
+  claimId         String?  @map("claim_id") @db.Uuid
+  invoiceId       String?  @map("invoice_id") @db.Uuid
+  remittanceId    String?  @map("remittance_id") @db.Uuid
+  amount          Decimal  @db.Decimal(12, 2)
+  paymentDate     DateTime @map("payment_date") @db.Date
+  method          String   @db.VarChar(20)
+  referenceNumber String?  @map("reference_number") @db.VarChar(100)
+  notes           String?
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  agency     Agency      @relation(fields: [agencyId], references: [id])
+  patient    Patient?    @relation(fields: [patientId], references: [id])
+  claim      Claim?      @relation(fields: [claimId], references: [id])
+  invoice    Invoice?    @relation(fields: [invoiceId], references: [id])
+  remittance Remittance? @relation(fields: [remittanceId], references: [id])
+
+  @@index([agencyId, paymentDate])
+  @@map("payments")
+}
+
+// ---------------------------------------------------------------------------
+// Payroll
+// ---------------------------------------------------------------------------
+
+enum PayPeriodStatus {
+  open
+  calculating
+  pending_approval
+  approved
+  exported
+}
+
+model PayPeriod {
+  id            String          @id @default(uuid()) @db.Uuid
+  agencyId      String          @map("agency_id") @db.Uuid
+  startDate     DateTime        @map("start_date") @db.Date
+  endDate       DateTime        @map("end_date") @db.Date
+  payDate       DateTime        @map("pay_date") @db.Date
+  status        PayPeriodStatus @default(open)
+  totalGrossPay Decimal         @default(0) @map("total_gross_pay") @db.Decimal(12, 2)
+  totalHours    Decimal         @default(0) @map("total_hours") @db.Decimal(10, 2)
+  totalVisits   Int             @default(0) @map("total_visits")
+  approvedById  String?         @map("approved_by") @db.Uuid
+  approvedAt    DateTime?       @map("approved_at") @db.Timestamptz
+  exportedAt    DateTime?       @map("exported_at") @db.Timestamptz
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  agency     Agency          @relation(fields: [agencyId], references: [id])
+  approvedBy User?           @relation("PayPeriodApprover", fields: [approvedById], references: [id])
+  payLines   PayLine[]
+  exports    PayrollExport[]
+
+  @@unique([agencyId, startDate, endDate])
+  @@index([agencyId, status])
+  @@map("pay_periods")
+}
+
+model PayLine {
+  id             String   @id @default(uuid()) @db.Uuid
+  payPeriodId    String   @map("pay_period_id") @db.Uuid
+  staffProfileId String   @map("staff_profile_id") @db.Uuid
+  source         String   @db.VarChar(20)
+  visitId        String?  @map("visit_id") @db.Uuid
+  /// Visit earnings derive from the EVV record, never the schedule.
+  evvRecordId    String?  @map("evv_record_id") @db.Uuid
+  serviceDate    DateTime @map("service_date") @db.Date
+  description    String
+  hours          Decimal? @db.Decimal(8, 2)
+  miles          Decimal? @db.Decimal(8, 2)
+  rate           Decimal  @db.Decimal(10, 2)
+  amount         Decimal  @db.Decimal(12, 2)
+  isOvertime     Boolean  @default(false) @map("is_overtime")
+  isHolidayPay   Boolean  @default(false) @map("is_holiday_pay")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  payPeriod    PayPeriod    @relation(fields: [payPeriodId], references: [id], onDelete: Cascade)
+  staffProfile StaffProfile @relation(fields: [staffProfileId], references: [id])
+  visit        Visit?       @relation(fields: [visitId], references: [id])
+  evvRecord    EvvRecord?   @relation(fields: [evvRecordId], references: [id])
+
+  @@index([payPeriodId, staffProfileId])
+  @@map("pay_lines")
+}
+
+model PayrollExport {
+  id            String   @id @default(uuid()) @db.Uuid
+  payPeriodId   String   @map("pay_period_id") @db.Uuid
+  format        String   @db.VarChar(20)
+  fileKey       String   @map("file_key") @db.VarChar(500)
+  recordCount   Int      @map("record_count")
+  generatedById String   @map("generated_by") @db.Uuid
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  payPeriod   PayPeriod @relation(fields: [payPeriodId], references: [id], onDelete: Cascade)
+  generatedBy User      @relation(fields: [generatedById], references: [id])
+
+  @@index([payPeriodId])
+  @@map("payroll_exports")
+}
+
+// ---------------------------------------------------------------------------
+// Documents
+// ---------------------------------------------------------------------------
+
+enum DocumentStatus {
+  uploaded
+  pending_signature
+  signed
+  faxed
+  archived
+  void
+}
+
+model StoredDocument {
+  id                String         @id @default(uuid()) @db.Uuid
+  agencyId          String         @map("agency_id") @db.Uuid
+  category          String         @db.VarChar(50)
+  status            DocumentStatus @default(uploaded)
+  fileName          String         @map("file_name") @db.VarChar(255)
+  mimeType          String         @map("mime_type") @db.VarChar(100)
+  sizeBytes         Int            @map("size_bytes")
+  /// S3 object key. Handed to a client only as a short-lived signed URL.
+  storageKey        String         @map("storage_key") @db.VarChar(500)
+  checksumSha256    String         @map("checksum_sha256") @db.VarChar(64)
+  ownerType         String         @map("owner_type") @db.VarChar(20)
+  ownerId           String         @map("owner_id") @db.Uuid
+  uploadedById      String         @map("uploaded_by") @db.Uuid
+  version           Int            @default(1)
+  previousVersionId String?        @map("previous_version_id") @db.Uuid
+  containsPhi       Boolean        @default(true) @map("contains_phi")
+  expiresAt         DateTime?      @map("expires_at") @db.Timestamptz
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  agency            Agency             @relation(fields: [agencyId], references: [id])
+  uploadedBy        User               @relation("DocumentUploader", fields: [uploadedById], references: [id])
+  previousVersion   StoredDocument?    @relation("DocumentVersion", fields: [previousVersionId], references: [id])
+  nextVersions      StoredDocument[]   @relation("DocumentVersion")
+  signatureRequests SignatureRequest[]
+  faxTransmissions  FaxTransmission[]
+  credentials       StaffCredential[]
+
+  @@index([agencyId, ownerType, ownerId])
+  @@index([agencyId, category])
+  @@map("documents")
+}
+
+enum SignatureStatus {
+  pending
+  signed
+  declined
+  expired
+}
+
+model SignatureRequest {
+  id                String          @id @default(uuid()) @db.Uuid
+  documentId        String          @map("document_id") @db.Uuid
+  signerRole        String          @map("signer_role") @db.VarChar(20)
+  signerUserId      String?         @map("signer_user_id") @db.Uuid
+  signerName        String          @map("signer_name") @db.VarChar(200)
+  signerEmail       String?         @map("signer_email") @db.VarChar(255)
+  status            SignatureStatus @default(pending)
+  signedAt          DateTime?       @map("signed_at") @db.Timestamptz
+  signatureType     String?         @map("signature_type") @db.VarChar(20)
+  signatureImageKey String?         @map("signature_image_key") @db.VarChar(500)
+  /// Captured for the E-SIGN attestation trail.
+  ipAddress         String?         @map("ip_address") @db.Inet
+  userAgent         String?         @map("user_agent")
+  /// Single-use token for an out-of-band signing link.
+  tokenHash         String?         @map("token_hash") @db.VarChar(64)
+  expiresAt         DateTime?       @map("expires_at") @db.Timestamptz
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  document   StoredDocument @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  signerUser User?          @relation(fields: [signerUserId], references: [id])
+
+  @@index([documentId])
+  @@index([status])
+  @@map("signature_requests")
+}
+
+model FaxTransmission {
+  id                String    @id @default(uuid()) @db.Uuid
+  documentId        String    @map("document_id") @db.Uuid
+  toFaxNumber       String    @map("to_fax_number") @db.VarChar(20)
+  status            String    @default("queued") @db.VarChar(20)
+  pageCount         Int?      @map("page_count")
+  providerReference String?   @map("provider_reference") @db.VarChar(100)
+  errorMessage      String?   @map("error_message")
+  sentAt            DateTime? @map("sent_at") @db.Timestamptz
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  document StoredDocument @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@index([documentId])
+  @@map("fax_transmissions")
+}
+
+// ---------------------------------------------------------------------------
+// Notifications & messaging
+// ---------------------------------------------------------------------------
+
+enum NotificationPriority {
+  low
+  normal
+  high
+  critical
+}
+
+model Notification {
+  id                  String               @id @default(uuid()) @db.Uuid
+  agencyId            String               @map("agency_id") @db.Uuid
+  recipientUserId     String               @map("recipient_user_id") @db.Uuid
+  type                String               @db.VarChar(50)
+  priority            NotificationPriority @default(normal)
+  /// Kept PHI-free: SMS and email leave our control plane.
+  title               String               @db.VarChar(255)
+  body                String
+  actionUrl           String?              @map("action_url") @db.VarChar(500)
+  relatedResourceType String?              @map("related_resource_type") @db.VarChar(50)
+  relatedResourceId   String?              @map("related_resource_id") @db.Uuid
+  readAt              DateTime?            @map("read_at") @db.Timestamptz
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  agency     Agency                   @relation(fields: [agencyId], references: [id])
+  recipient  User                     @relation(fields: [recipientUserId], references: [id], onDelete: Cascade)
+  deliveries NotificationDelivery[]
+
+  @@index([recipientUserId, readAt])
+  @@index([agencyId, createdAt])
+  @@map("notifications")
+}
+
+model NotificationDelivery {
+  id                String    @id @default(uuid()) @db.Uuid
+  notificationId    String    @map("notification_id") @db.Uuid
+  channel           String    @db.VarChar(10)
+  status            String    @default("queued") @db.VarChar(20)
+  providerMessageId String?   @map("provider_message_id") @db.VarChar(100)
+  attemptCount      Int       @default(0) @map("attempt_count")
+  sentAt            DateTime? @map("sent_at") @db.Timestamptz
+  deliveredAt       DateTime? @map("delivered_at") @db.Timestamptz
+  failedAt          DateTime? @map("failed_at") @db.Timestamptz
+  errorMessage      String?   @map("error_message")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  notification Notification @relation(fields: [notificationId], references: [id], onDelete: Cascade)
+
+  @@index([notificationId])
+  @@map("notification_deliveries")
+}
+
+model NotificationPreference {
+  id              String  @id @default(uuid()) @db.Uuid
+  userId          String  @map("user_id") @db.Uuid
+  type            String  @db.VarChar(50)
+  channels        String[]
+  isEnabled       Boolean @default(true) @map("is_enabled")
+  quietHoursStart String? @map("quiet_hours_start") @db.VarChar(5)
+  quietHoursEnd   String? @map("quiet_hours_end") @db.VarChar(5)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, type])
+  @@map("notification_preferences")
+}
+
+model MessageThread {
+  id            String    @id @default(uuid()) @db.Uuid
+  agencyId      String    @map("agency_id") @db.Uuid
+  subject       String?   @db.VarChar(255)
+  /// Set when the thread concerns a patient - drives PHI access auditing.
+  patientId     String?   @map("patient_id") @db.Uuid
+  lastMessageAt DateTime? @map("last_message_at") @db.Timestamptz
+  isArchived    Boolean   @default(false) @map("is_archived")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  agency       Agency                     @relation(fields: [agencyId], references: [id])
+  patient      Patient?                   @relation(fields: [patientId], references: [id])
+  participants MessageThreadParticipant[]
+  messages     SecureMessage[]
+
+  @@index([agencyId, lastMessageAt])
+  @@map("message_threads")
+}
+
+model MessageThreadParticipant {
+  threadId   String    @map("thread_id") @db.Uuid
+  userId     String    @map("user_id") @db.Uuid
+  lastReadAt DateTime? @map("last_read_at") @db.Timestamptz
+
+  thread MessageThread @relation(fields: [threadId], references: [id], onDelete: Cascade)
+  user   User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([threadId, userId])
+  @@map("message_thread_participants")
+}
+
+model SecureMessage {
+  id            String   @id @default(uuid()) @db.Uuid
+  threadId      String   @map("thread_id") @db.Uuid
+  senderId      String   @map("sender_id") @db.Uuid
+  body          String
+  attachmentIds String[] @map("attachment_ids")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  thread MessageThread @relation(fields: [threadId], references: [id], onDelete: Cascade)
+  sender User          @relation(fields: [senderId], references: [id])
+
+  @@index([threadId, createdAt])
+  @@map("secure_messages")
+}
+
+// ---------------------------------------------------------------------------
+// Reporting
+// ---------------------------------------------------------------------------
+
+enum ReportJobStatus {
+  queued
+  running
+  completed
+  failed
+}
+
+model ReportJob {
+  id            String          @id @default(uuid()) @db.Uuid
+  agencyId      String          @map("agency_id") @db.Uuid
+  requestedById String          @map("requested_by") @db.Uuid
+  type          String          @db.VarChar(50)
+  format        String          @db.VarChar(10)
+  status        ReportJobStatus @default(queued)
+  progress      Int             @default(0)
+  parameters    Json?
+  resultKey     String?         @map("result_key") @db.VarChar(500)
+  rowCount      Int?            @map("row_count")
+  errorMessage  String?         @map("error_message")
+  requestedAt   DateTime        @default(now()) @map("requested_at") @db.Timestamptz
+  completedAt   DateTime?       @map("completed_at") @db.Timestamptz
+  /// Report output holds PHI, so the artifact is reaped on this date.
+  expiresAt     DateTime?       @map("expires_at") @db.Timestamptz
+
+  agency      Agency @relation(fields: [agencyId], references: [id])
+  requestedBy User   @relation(fields: [requestedById], references: [id])
+
+  @@index([agencyId, status])
+  @@map("report_jobs")
+}
